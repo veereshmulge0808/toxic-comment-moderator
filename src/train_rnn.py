@@ -186,7 +186,7 @@ class ToxicBiGRU(nn.Module):
         gru_out, _ = self.gru(emb)
 
         # 1. Masked Global Max Pooling
-        masked_gru = gru_out.masked_fill(~mask.unsqueeze(-1), -1e9)
+        masked_gru = gru_out.masked_fill(~mask.unsqueeze(-1), torch.finfo(gru_out.dtype).min)
         max_pool = masked_gru.max(dim=1).values
 
         # 2. Masked Global Average Pooling
