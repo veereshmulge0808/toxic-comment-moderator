@@ -4,7 +4,7 @@ An end-to-end multi-label toxic comment moderation system trained on the Jigsaw 
 
 ## Live Links
 
-- **Live Web Console & API:** `https://toxic-comment-moderator-1.onrender.com`
+- **Live Web Console & API:** 'https://toxic-comment-moderator-1.onrender.com'
 - **Discord Server Invite Link:** 'https://discord.com/oauth2/authorize?client_id=1576649464066875562'
 
 ## Model Progression & Benchmarks
