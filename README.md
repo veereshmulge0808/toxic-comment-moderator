@@ -1,38 +1,24 @@
-# Real-Time Multi-Label Toxic Comment Moderation System
+# ToxicGuard AI — Real-Time Toxic Comment Moderator
 
-An end-to-end Natural Language Processing and Deep Learning system trained on the Wikipedia Jigsaw Toxic Comment dataset to detect six overlapping categories of online abuse (`toxic`, `severe_toxic`, `obscene`, `threat`, `insult`, `identity_hate`) and moderate live messages via a quantized FastAPI microservice.
+An end-to-end multi-label toxic comment moderation system trained on the Jigsaw Toxic Comment dataset across six toxicity categories (`toxic`, `severe_toxic`, `obscene`, `threat`, `insult`, and `identity_hate`). It combines a calibrated `roberta-base` classifier compressed with ONNX Runtime dynamic INT8 quantization, a FastAPI inference service and web console, and a plug-and-play Discord moderation bot running in a single low-RAM container.
 
-## System Architecture
+## Live Links
 
-1. **Validation & Data Pipeline:** 5-fold `MultilabelStratifiedKFold` cross-validation preserving exact class proportions for ultra-rare categories (`threat` at ~0.30%).
-2. **Progressive Modeling Ladder:**
-   - **Baseline:** Word `(1,2)` + Character `(2,5)` TF-IDF with One-vs-Rest Logistic Regression.
-   - **Sequence Deep Learning:** Pretrained FastText embeddings + Bidirectional GRU with Global Max/Average Dual Pooling.
-   - **Transformer Fine-Tuning:** Fine-tuned encoder Transformer (`DeBERTa-v3` / `ModernBERT`) optimized via `BCEWithLogitsLoss`.
-3. **Production Optimization:** Post-training dynamic INT8 quantization via ONNX Runtime (`<30ms` CPU inference) paired with Precision-Recall calibrated per-class thresholds.
-4. **Deployment:** Containerized FastAPI REST service integrated with a real-time Discord moderation bot / interactive chat UI.
+- **Live Web Console & API:** `https://toxic-comment-moderator-1.onrender.com`
+- **Discord Server Invite Link:** 'https://discord.com/oauth2/authorize?client_id=1576649464066875562'
 
-## Setup & Phase 1 Execution
+## Model Progression & Benchmarks
 
-```bash
-# 1. Create and activate virtual environment
-python -m venv .venv
-source .venv/bin/activate        # On Windows: .venv\Scripts\activate
+| Stage | Approach | Key Metric / Result | Notes |
+| :--- | :--- | :--- | :--- |
+| **Baseline** | TF-IDF + Logistic Regression | `0.98631` OOF ROC AUC (~`1.98 ms/msg`) | Fast linear baseline across all 6 labels |
+| **Neural Sequence** | FastText 300d + BiGRU (masked dual pooling) | Sequence classification benchmark | Captures word order and context |
+| **Transformer** | Fine-tuned `roberta-base` | `0.98832` Val OOF ROC AUC / `0.98482` Holdout ROC AUC | Strongest multi-label toxicity discrimination |
+| **Optimization & Calibration** | Dynamic INT8 ONNX + $F_{0.5}$ / $F_1$ thresholds | `119.6 MB` model, ~`100.81 ms/msg` CPU, zero accuracy loss | Tiered `ALLOW`, `FLAG_FOR_REVIEW`, and `BLOCK` decisions |
 
-# 2. Install dependencies
-pip install -r requirements.txt
+## Architecture & Plug-and-Play Deployment
 
-# 3. Download dataset & filter unscored test labels
-python scripts/download_data.py
-
-# 4. Generate deterministic 5-fold stratified split
-python -m src.create_folds
-
-## Model Progression Benchmarks
-
-| Phase | Model Architecture | Validation / OOF ROC AUC | Holdout Test ROC AUC | CPU Latency (ms/msg) | Status |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| **Phase 3** | Word + Char TF-IDF + Logistic Regression | `0.98631` | `0.98063` | `1.98 ms/msg` | Completed |
-| **Phase 4** | FastText 300d + BiGRU (Dual Pooling) | `0.98608` | `0.97948` | `~4.50 ms/msg` | Completed |
-| **Phase 5** | Fine-Tuned `roberta-base` (FP32) | `0.98832` | `0.98482` | `~380 ms/msg` | Completed |
-| **Phase 6** | ONNX Runtime Dynamic INT8 (`119.6 MB`) | `0.99268` *(500-sample check)* | `~0.9848` | `100.81 ms/msg` *(2-vCPU VM)* | Completed |
+- **Decoupled Artifacts:** Model weights (`model_int8.onnx`), `thresholds.json`, and `tokenizer.json` are stored on Hugging Face Hub and baked into the Docker image during build so GitHub stays free of large binaries.
+- **Low-RAM Runtime:** Uses `onnxruntime` (`CPUExecutionProvider`) and the standalone `tokenizers` library instead of full PyTorch/`transformers` overhead, fitting comfortably inside a 512 MB container.
+- **Unified Microservice (`api/app.py` + `bot/discord_bot.py`):** Serves `/` (interactive web console), `/health`, `/predict`, and `/predict/batch` via FastAPI while running the Discord bot in-process (`on_message`, `on_message_edit`, `#mod-logs` embeds, and `/modcheck`).
+- **24/7 Cloud Hosting:** Deployed via Docker on Render with an external 10-minute `/health` monitor on `cron-job.org` to prevent idle spin-down.
