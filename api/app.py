@@ -121,18 +121,37 @@ async def lifespan(app: FastAPI):
     app.state.tokenizer = tokenizer
     app.state.thresholds = config["thresholds"]
     app.state.label_cols = config["label_cols"]
+    app.state.discord_bot_error = None
+
+    async def run_discord_bot(token: str) -> None:
+        try:
+            async with discord_bot:
+                await discord_bot.start(token)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            app.state.discord_bot_error = f"{type(exc).__name__}: {exc}"
+            print(f"[ERROR] Discord bot failed: {app.state.discord_bot_error}", flush=True)
 
     bot_task = None
-    discord_token = os.getenv("DISCORD_TOKEN")
-    if discord_token and os.getenv("ENABLE_DISCORD_BOT", "true").lower() == "true":
+    discord_token = (os.getenv("DISCORD_TOKEN") or "").strip().strip('"').strip("'")
+    if not discord_token:
+        app.state.discord_bot_error = "DISCORD_TOKEN is missing or empty."
+        print(f"[WARN] {app.state.discord_bot_error}", flush=True)
+    elif os.getenv("ENABLE_DISCORD_BOT", "true").lower() == "true":
         discord_bot.local_scorer = lambda text: score_texts_sync([text], app.state)[0].model_dump()
-        bot_task = asyncio.create_task(discord_bot.start(discord_token))
+        bot_task = asyncio.create_task(run_discord_bot(discord_token))
 
     yield
 
     if bot_task is not None:
-        await discord_bot.close()
+        if not discord_bot.is_closed():
+            await discord_bot.close()
         bot_task.cancel()
+        try:
+            await bot_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(
@@ -149,6 +168,7 @@ def health_check(request: Request):
         "status": "healthy",
         "model": "roberta-base-jigsaw-int8",
         "discord_bot_ready": discord_bot.is_ready(),
+        "discord_bot_error": getattr(request.app.state, "discord_bot_error", None),
         "providers": request.app.state.session.get_providers(),
     }
 
