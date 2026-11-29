@@ -1,12 +1,16 @@
+import asyncio
 import json
+import os
 import time
 from contextlib import asynccontextmanager
 
 import numpy as np
 import onnxruntime as ort
+from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
-from transformers import AutoTokenizer
+from huggingface_hub import snapshot_download
+from tokenizers import Tokenizer
 
 from api.schemas import (
     BatchModerationRequest,
@@ -14,65 +18,38 @@ from api.schemas import (
     ModerationRequest,
     ModerationResponse,
 )
+from bot.discord_bot import bot as discord_bot
 from src.config import ARTIFACTS_DIR
 from src.preprocessing import clean_text
 
+load_dotenv()
+
 PRODUCTION_DIR = ARTIFACTS_DIR / "production"
 MODEL_PATH = PRODUCTION_DIR / "model_int8.onnx"
-TOKENIZER_PATH = PRODUCTION_DIR / "tokenizer"
+TOKENIZER_FILE = PRODUCTION_DIR / "tokenizer" / "tokenizer.json"
 THRESHOLDS_PATH = PRODUCTION_DIR / "thresholds.json"
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    with open(THRESHOLDS_PATH, "r", encoding="utf-8") as f:
-        config = json.load(f)
-
-    sess_options = ort.SessionOptions()
-    sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-
-    app.state.session = ort.InferenceSession(
-        str(MODEL_PATH),
-        sess_options,
-        providers=["CPUExecutionProvider"],
-    )
-    app.state.tokenizer = AutoTokenizer.from_pretrained(str(TOKENIZER_PATH))
-    app.state.thresholds = config["thresholds"]
-    app.state.label_cols = config["label_cols"]
-    app.state.max_len = config["max_len"]
-    yield
+def ensure_production_artifacts() -> None:
+    if MODEL_PATH.exists() and TOKENIZER_FILE.exists() and THRESHOLDS_PATH.exists():
+        return
+    repo_id = os.getenv("HF_MODEL_REPO")
+    if not repo_id:
+        raise RuntimeError("Model artifacts missing and HF_MODEL_REPO is not set.")
+    PRODUCTION_DIR.mkdir(parents=True, exist_ok=True)
+    snapshot_download(repo_id=repo_id, repo_type="model", local_dir=str(PRODUCTION_DIR))
 
 
-app = FastAPI(
-    title="Real-Time Toxic Comment Moderation API",
-    description="INT8 Quantized RoBERTa-base multi-label toxicity classifier with calibrated F0.5/F1 thresholds.",
-    version="1.0.0",
-    lifespan=lifespan,
-)
-
-
-def _score_texts(texts: list[str], request: Request) -> list[ModerationResponse]:
+def score_texts_sync(texts: list[str], state) -> list[ModerationResponse]:
     t0 = time.perf_counter()
     cleaned = [clean_text(t) for t in texts]
-    tokenizer = request.app.state.tokenizer
-    session = request.app.state.session
-    thresholds = request.app.state.thresholds
-    label_cols = request.app.state.label_cols
-    max_len = request.app.state.max_len
+    encodings = state.tokenizer.encode_batch(cleaned)
+    input_ids = np.array([e.ids for e in encodings], dtype=np.int64)
+    attention_mask = np.array([e.attention_mask for e in encodings], dtype=np.int64)
 
-    enc = tokenizer(
-        cleaned,
-        truncation=True,
-        max_length=max_len,
-        padding=True,
-        return_tensors="np",
-    )
-    logits = session.run(
+    logits = state.session.run(
         ["logits"],
-        {
-            "input_ids": enc["input_ids"].astype(np.int64),
-            "attention_mask": enc["attention_mask"].astype(np.int64),
-        },
+        {"input_ids": input_ids, "attention_mask": attention_mask},
     )[0]
     probs_batch = 1.0 / (1.0 + np.exp(-logits))
     per_item_ms = ((time.perf_counter() - t0) * 1000.0) / len(texts)
@@ -83,10 +60,10 @@ def _score_texts(texts: list[str], request: Request) -> list[ModerationResponse]
         flagged: list[str] = []
         categories: dict[str, CategoryResult] = {}
 
-        for idx, label in enumerate(label_cols):
+        for idx, label in enumerate(state.label_cols):
             p = float(prob_vec[idx])
-            flag_thr = thresholds[label]["flag_threshold"]
-            block_thr = thresholds[label]["block_threshold"]
+            flag_thr = state.thresholds[label]["flag_threshold"]
+            block_thr = state.thresholds[label]["block_threshold"]
 
             if p >= block_thr:
                 status = "BLOCK"
@@ -104,13 +81,7 @@ def _score_texts(texts: list[str], request: Request) -> list[ModerationResponse]
                 status=status,
             )
 
-        if blocked:
-            decision = "BLOCK"
-        elif flagged:
-            decision = "FLAG_FOR_REVIEW"
-        else:
-            decision = "ALLOW"
-
+        decision = "BLOCK" if blocked else ("FLAG_FOR_REVIEW" if flagged else "ALLOW")
         responses.append(
             ModerationResponse(
                 decision=decision,
@@ -123,23 +94,73 @@ def _score_texts(texts: list[str], request: Request) -> list[ModerationResponse]
     return responses
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    ensure_production_artifacts()
+
+    with open(THRESHOLDS_PATH, "r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    sess_options = ort.SessionOptions()
+    sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    sess_options.intra_op_num_threads = 1
+    sess_options.inter_op_num_threads = 1
+    sess_options.enable_cpu_mem_arena = False
+
+    app.state.session = ort.InferenceSession(
+        str(MODEL_PATH),
+        sess_options,
+        providers=["CPUExecutionProvider"],
+    )
+
+    tokenizer = Tokenizer.from_file(str(TOKENIZER_FILE))
+    pad_id = tokenizer.token_to_id("<pad>") or 1
+    tokenizer.enable_truncation(max_length=config["max_len"])
+    tokenizer.enable_padding(pad_id=pad_id, pad_token="<pad>")
+
+    app.state.tokenizer = tokenizer
+    app.state.thresholds = config["thresholds"]
+    app.state.label_cols = config["label_cols"]
+
+    bot_task = None
+    discord_token = os.getenv("DISCORD_TOKEN")
+    if discord_token and os.getenv("ENABLE_DISCORD_BOT", "true").lower() == "true":
+        discord_bot.local_scorer = lambda text: score_texts_sync([text], app.state)[0].model_dump()
+        bot_task = asyncio.create_task(discord_bot.start(discord_token))
+
+    yield
+
+    if bot_task is not None:
+        await discord_bot.close()
+        bot_task.cancel()
+
+
+app = FastAPI(
+    title="Real-Time Toxic Comment Moderation API",
+    description="INT8 Quantized RoBERTa-base multi-label toxicity classifier with calibrated F0.5/F1 thresholds.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
 @app.get("/health")
 def health_check(request: Request):
     return {
         "status": "healthy",
         "model": "roberta-base-jigsaw-int8",
+        "discord_bot_ready": discord_bot.is_ready(),
         "providers": request.app.state.session.get_providers(),
     }
 
 
 @app.post("/predict", response_model=ModerationResponse)
 def predict_single(payload: ModerationRequest, request: Request):
-    return _score_texts([payload.text], request)[0]
+    return score_texts_sync([payload.text], request.app.state)[0]
 
 
 @app.post("/predict/batch", response_model=list[ModerationResponse])
 def predict_batch(payload: BatchModerationRequest, request: Request):
-    return _score_texts(payload.texts, request)
+    return score_texts_sync(payload.texts, request.app.state)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -149,12 +170,10 @@ def moderation_console():
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Toxic Comment Moderator — INT8 Inference Console</title>
+  <title>Toxic Comment Moderator</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; max-width: 780px; margin: 40px auto; padding: 0 20px; }
-    h1 { font-size: 1.5rem; margin-bottom: 4px; }
-    textarea { width: 100%; height: 110px; background: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 12px; font-size: 1rem; box-sizing: border-box; }
-    p.sub { color: #94a3b8; margin-top: 0; font-size: 0.9rem; }
+    h1 { font-size: 1.5rem; margin-bottom: 16px; }
     textarea { width: 100%; height: 110px; background: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 12px; font-size: 1rem; box-sizing: border-box; }
     .samples { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 14px; }
     .chip { background: #1e293b; border: 1px solid #334155; color: #cbd5e1; padding: 5px 10px; border-radius: 6px; cursor: pointer; font-size: 0.8rem; }
@@ -201,8 +220,7 @@ def moderation_console():
         body: JSON.stringify({ text })
       });
       const data = await res.json();
-      const card = document.getElementById('result');
-      card.style.display = 'block';
+      document.getElementById('result').style.display = 'block';
       const badge = document.getElementById('decision');
       badge.className = 'badge ' + data.decision;
       badge.textContent = data.decision;
