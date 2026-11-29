@@ -33,6 +33,6 @@ python -m src.create_folds
 | Phase | Model Architecture | 5-Fold OOF ROC AUC | CPU Latency (ms/msg) | Status |
 | :--- | :--- | :---: | :---: | :--- |
 | **Phase 3** | Word + Char TF-IDF + Logistic Regression | `0.98631` | `1.98 ms/msg` | Completed |
-| **Phase 4** | FastText + BiGRU (Dual Pooling) | *Pending* | *Pending* | In Progress |
-| **Phase 5** | Fine-Tuned Transformer (`DeBERTa-v3` / `ModernBERT`) | *Pending* | *Pending* | Planned |
+| **Phase 4** | FastText + BiGRU (Dual Pooling) | `0.98608` | `~4.5 ms/msg` (GPU/CPU) | Completed |
+| **Phase 5** | Fine-Tuned Transformer (`roberta-base`) | *Pending* | *Pending* | In Progress |
 | **Phase 6** | ONNX INT8 Quantized Transformer | *Pending* | *Pending* | Planned |
