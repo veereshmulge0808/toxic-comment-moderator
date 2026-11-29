@@ -1,7 +1,6 @@
 import argparse
 import os
 import time
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -12,7 +11,6 @@ from torch.utils.data import DataLoader, Dataset
 from transformers import (
     AutoModelForSequenceClassification,
     AutoTokenizer,
-    DataCollatorWithPadding,
     get_cosine_schedule_with_warmup,
 )
 
@@ -51,7 +49,7 @@ class ToxicTransformerDataset(Dataset):
             texts,
             truncation=True,
             max_length=MAX_LEN,
-            padding=False,  # Dynamic padding handled per-batch by DataCollatorWithPadding
+            padding=False,
         )
         self.labels = labels
 
@@ -66,6 +64,26 @@ class ToxicTransformerDataset(Dataset):
         if self.labels is not None:
             item["labels"] = torch.tensor(self.labels[idx], dtype=torch.float32)
         return item
+
+
+def make_collate_fn(tokenizer):
+    """Pads token sequences dynamically per batch and stacks multi-label tensors cleanly."""
+
+    def collate_fn(features: list[dict]) -> dict[str, torch.Tensor]:
+        labels = None
+        if "labels" in features[0]:
+            labels = torch.stack([f["labels"] for f in features])
+
+        batch_inputs = [
+            {"input_ids": f["input_ids"], "attention_mask": f["attention_mask"]}
+            for f in features
+        ]
+        batch = tokenizer.pad(batch_inputs, padding=True, return_tensors="pt")
+        if labels is not None:
+            batch["labels"] = labels
+        return batch
+
+    return collate_fn
 
 
 def compute_mean_roc_auc(y_true: np.ndarray, y_pred: np.ndarray) -> tuple[float, dict[str, float]]:
@@ -95,7 +113,7 @@ def train_single_fold(
     train_df: pd.DataFrame,
     test_loader: DataLoader,
     tokenizer,
-    collator: DataCollatorWithPadding,
+    collate_fn,
     device: torch.device,
     use_amp: bool,
 ) -> None:
@@ -112,7 +130,7 @@ def train_single_fold(
         ToxicTransformerDataset(trn_texts, tokenizer, y_trn),
         batch_size=TRAIN_BATCH_SIZE,
         shuffle=True,
-        collate_fn=collator,
+        collate_fn=collate_fn,
         num_workers=2,
         pin_memory=use_amp,
     )
@@ -120,7 +138,7 @@ def train_single_fold(
         ToxicTransformerDataset(val_texts, tokenizer),
         batch_size=EVAL_BATCH_SIZE,
         shuffle=False,
-        collate_fn=collator,
+        collate_fn=collate_fn,
         num_workers=2,
         pin_memory=use_amp,
     )
@@ -160,6 +178,7 @@ def train_single_fold(
     for epoch in range(1, EPOCHS + 1):
         model.train()
         running_loss = 0.0
+        samples_seen = 0
         for step, batch in enumerate(trn_loader, start=1):
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             attention_mask = batch["attention_mask"].to(device, non_blocking=True)
@@ -178,10 +197,11 @@ def train_single_fold(
             scheduler.step()
 
             running_loss += loss.item() * len(input_ids)
+            samples_seen += len(input_ids)
             if step % 1000 == 0 or step == len(trn_loader):
                 print(
                     f"Fold {fold} | Epoch {epoch}/{EPOCHS} | "
-                    f"Step {step}/{len(trn_loader)} | Loss: {running_loss / (step * TRAIN_BATCH_SIZE):.4f}"
+                    f"Step {step}/{len(trn_loader)} | Loss: {running_loss / samples_seen:.4f}"
                 )
 
         val_probs = predict_loader(model, val_loader, device, use_amp)
@@ -194,7 +214,6 @@ def train_single_fold(
             model.save_pretrained(fold_ckpt_dir)
             tokenizer.save_pretrained(fold_ckpt_dir)
 
-    # Save fold OOF and test predictions immediately for fault tolerance
     np.save(TRANSFORMER_DIR / f"oof_fold{fold}.npy", best_val_probs)
 
     best_model = AutoModelForSequenceClassification.from_pretrained(fold_ckpt_dir).to(device)
@@ -261,20 +280,20 @@ def main() -> None:
     test_df = pd.read_csv(TEST_CLEAN_PATH)
 
     tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-    collator = DataCollatorWithPadding(tokenizer=tokenizer)
+    collate_fn = make_collate_fn(tokenizer)
 
     test_texts = test_df["comment_text"].fillna("").map(clean_text).tolist()
     test_loader = DataLoader(
         ToxicTransformerDataset(test_texts, tokenizer),
         batch_size=EVAL_BATCH_SIZE,
         shuffle=False,
-        collate_fn=collator,
+        collate_fn=collate_fn,
         num_workers=2,
         pin_memory=use_amp,
     )
 
     for fold in args.folds:
-        train_single_fold(fold, train_df, test_loader, tokenizer, collator, device, use_amp)
+        train_single_fold(fold, train_df, test_loader, tokenizer, collate_fn, device, use_amp)
 
     aggregate_and_report(train_df, test_df)
 
