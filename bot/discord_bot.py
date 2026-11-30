@@ -69,6 +69,8 @@ class ToxicModeratorBot(discord.Client):
             return
         # if isinstance(message.author, discord.Member) and message.author.guild_permissions.administrator:
             # return
+        if getattr(message.channel, "name", None) == MOD_LOG_CHANNEL_NAME:
+            return
 
         result = await self.score_text(message.content)
         if not result or result["decision"] == "ALLOW":
