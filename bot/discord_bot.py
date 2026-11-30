@@ -67,8 +67,8 @@ class ToxicModeratorBot(discord.Client):
     async def evaluate_message(self, message: discord.Message) -> None:
         if message.author.bot or message.guild is None or not message.content:
             return
-        if isinstance(message.author, discord.Member) and message.author.guild_permissions.administrator:
-            return
+        # if isinstance(message.author, discord.Member) and message.author.guild_permissions.administrator:
+            # return
 
         result = await self.score_text(message.content)
         if not result or result["decision"] == "ALLOW":
