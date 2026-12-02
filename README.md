@@ -21,4 +21,4 @@ An end-to-end multi-label toxic comment moderation system trained on the Jigsaw 
 - **Decoupled Artifacts:** Model weights (`model_int8.onnx`), `thresholds.json`, and `tokenizer.json` are stored on Hugging Face Hub and baked into the Docker image during build so GitHub stays free of large binaries.
 - **Low-RAM Runtime:** Uses `onnxruntime` (`CPUExecutionProvider`) and the standalone `tokenizers` library instead of full PyTorch/`transformers` overhead, fitting comfortably inside a 512 MB container.
 - **Unified Microservice (`api/app.py` + `bot/discord_bot.py`):** Serves `/` (interactive web console), `/health`, `/predict`, and `/predict/batch` via FastAPI while running the Discord bot in-process (`on_message`, `on_message_edit`, `#mod-logs` embeds, and `/modcheck`).
-- **24/7 Cloud Hosting:** Deployed via Docker on Render with an external 10-minute `/health` monitor on `cron-job.org` to prevent idle spin-down.
+- **24/7 Cloud Hosting:** Deployed via Docker on Render with an external monitor as a reminder for the server to keep running.
